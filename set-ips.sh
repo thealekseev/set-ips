@@ -1,7 +1,29 @@
 #!/bin/bash
 # ==============================================================================
-# Интерактивный менеджер IP и DNS для Netplan (Версия 8.7)
-# Исправлено: trap с откатом, обрезка @, выделенный файл, sort_keys, коды ошибок
+# Интерактивный менеджер IP и DNS для Netplan (Версия 9.0, audited)
+#
+# Изменения по итогам аудита:
+#   1.  get_ssh_ips: корректное определение IP активных SSH-сессий даже под sudo
+#       (SSH_CONNECTION $3 + локальные адреса ESTAB-сокетов sshd; IPv6-safe)
+#   2.  Trap на INT/TERM/HUP с откатом файла; "грязное" состояние отслеживается
+#       глобально — обрыв связи не оставит изменённый конфиг для применения
+#       при перезагрузке
+#   3.  DNS-операции по умолчанию НЕ трогают dhcp (режим keep) — без риска
+#       отключить DHCP и потерять связь
+#   4.  apt без timeout (DPkg::Lock::Timeout + noninteractive); фоновый процесс
+#       run_cmd убивается в обработчике сигнала
+#   5.  Фильтр виртуальных интерфейсов: префиксы без якоря $ (docker0, veth*,
+#       wg0, tun0, virbr0, br-* теперь реально фильтруются)
+#   6.  Атомарная запись YAML (tempfile + os.replace); бэкап проверяется на успех
+#   7.  На путях ошибки ДО применения — только восстановление файла,
+#       без лишнего netplan apply; ошибки откаточного apply не подавляются
+#   8.  netplan generate перед ОБОИМИ режимами применения; честные сообщения
+#   9.  Детект cloud-init и предложение отключить его управление сетью
+#   10. Меню: 10#-арифметика (ввод "08" больше не падает), лимит длины числа
+#   11. Исправлен спиннер, убран мёртвый код, flock от параллельного запуска,
+#       уникальные имена бэкапов (PID), создание файла с umask 077
+#   12. Поддержка IPv6-статики при вводе IP; запрет /0, loopback и multicast
+#       для статических адресов; точное сравнение имён интерфейсов (awk)
 # ==============================================================================
 
 set -uo pipefail
@@ -18,35 +40,98 @@ error() { echo -e "${RED}[ERROR]${NC} $*" >&2; }
 ok()    { echo -e "${GREEN}[ OK ]${NC} $*"; }
 header(){ echo -e "\n${CYAN}═══════════════════════════════════════════════════${NC}"; echo -e "${CYAN}  $*${NC}"; echo -e "${CYAN}═══════════════════════════════════════════════════${NC}\n"; }
 
-# Глобальный trap (восстанавливается внутри apply_netplan_safely)
-trap 'echo; warn "Прервано пользователем (SIGINT)."; exit 130' INT
-trap 'echo; warn "Прервано (SIGTERM)."; exit 143' TERM
+# ---------- Глобальное состояние ----------
+NETPLAN_FILE="/etc/netplan/99-static-ips.yaml"
+RUN_CMD_PID=""      # фоновый процесс run_cmd (убивается при сигнале)
+RUN_CMD_TMP=""      # его временный файл
+DIRTY_FILE=""       # файл, изменённый, но ещё не применённый/не откаченный
+DIRTY_BACKUP=""     # бэкап для его восстановления
 
-# ---------- Спиннер + Таймер ----------
+mark_dirty()  { DIRTY_FILE="$1"; DIRTY_BACKUP="$2"; }
+clear_dirty() { DIRTY_FILE=""; DIRTY_BACKUP=""; }
+
+# FIX #2: восстановление "грязного" файла при любом прерывании
+restore_dirty() {
+    if [[ -n "$DIRTY_FILE" && -n "$DIRTY_BACKUP" && -f "$DIRTY_BACKUP" ]]; then
+        if install -m 600 "$DIRTY_BACKUP" "$DIRTY_FILE" 2>/dev/null; then
+            warn "Изменённый файл восстановлен из бэкапа: $DIRTY_BACKUP"
+        else
+            error "НЕ удалось восстановить $DIRTY_FILE! Бэкап: $DIRTY_BACKUP"
+        fi
+    fi
+}
+
+on_signal() {
+    local sig="$1" code="$2"
+    echo
+    warn "Прервано ($sig)."
+    if [[ -n "$RUN_CMD_PID" ]]; then
+        kill "$RUN_CMD_PID" 2>/dev/null || true
+    fi
+    [[ -n "$RUN_CMD_TMP" ]] && rm -f "$RUN_CMD_TMP" 2>/dev/null
+    restore_dirty
+    exit "$code"
+}
+
+set_global_traps() {
+    trap 'on_signal SIGINT 130' INT
+    trap 'on_signal SIGTERM 143' TERM
+    trap 'on_signal SIGHUP 129' HUP   # FIX: обрыв SSH-соединения тоже откатывает
+}
+set_global_traps
+
+# ---------- Проверка прав и зависимостей ----------
+if [[ $EUID -ne 0 ]]; then
+    error "Скрипт нужно запускать от root (через sudo)."
+    exit 1
+fi
+
+if ! command -v netplan &>/dev/null; then
+    error "Утилита netplan не найдена. Установите: apt install netplan.io"
+    exit 1
+fi
+
+# FIX #11: защита от параллельного запуска
+LOCK_FILE="/run/lock/set-ips.lock"
+[[ -d /run/lock ]] || LOCK_FILE="/tmp/set-ips.lock"
+exec 9>"$LOCK_FILE" || { error "Не могу открыть lock-файл $LOCK_FILE"; exit 1; }
+if ! flock -n 9; then
+    error "Другая копия скрипта уже запущена (lock: $LOCK_FILE)."
+    exit 1
+fi
+
+# ---------- Спиннер + Таймер (для диагностических команд) ----------
 run_cmd() {
+    if [[ $# -lt 3 ]]; then
+        error "run_cmd: нужно описание, таймаут и команда."
+        return 2
+    fi
     local description="$1"
-    local timeout_sec="${2:-60}"
+    local timeout_sec="$2"
     shift 2
-    
+
     local show_output="no"
     if [[ "${1:-}" == "yes" || "${1:-}" == "no" ]]; then
         show_output="$1"
         shift
     fi
-    
+
     local cmd=("$@")
 
     echo -ne "${CYAN}[...]${NC} $description "
     local start_ms=$(date +%s%3N 2>/dev/null || echo "$(date +%s)000")
-    local spin_chars=('⠋' '⠙' '⠹' '' '⠼' '⠴' '⠦' '⠧' '' '⠏')
+    # FIX #11: восстановлены потерянные символы спиннера
+    local spin_chars=('⠋' '⠙' '⠹' '⠸' '⠼' '⠴' '⠦' '⠧' '⠇' '⠏')
     local i=0
     local tmpfile
     tmpfile=$(mktemp)
+    RUN_CMD_TMP="$tmpfile"
 
     timeout --kill-after=2 "$timeout_sec" "${cmd[@]}" > "$tmpfile" 2>&1 &
     local pid=$!
+    RUN_CMD_PID="$pid"
 
-    while kill -0 $pid 2>/dev/null; do
+    while kill -0 "$pid" 2>/dev/null; do
         local current_ms=$(date +%s%3N 2>/dev/null || echo "$(date +%s)000")
         local elapsed=$(( (current_ms - start_ms) / 1000 ))
         echo -ne "\r${CYAN}[${spin_chars[$i]}]${NC} $description (${elapsed}с)"
@@ -54,8 +139,9 @@ run_cmd() {
         sleep 0.1
     done
 
-    wait $pid
+    wait "$pid"
     local exit_code=$?
+    RUN_CMD_PID=""
     local end_ms=$(date +%s%3N 2>/dev/null || echo "$(date +%s)000")
     local duration_ms=$((end_ms - start_ms))
     local duration_sec=$((duration_ms / 1000))
@@ -78,23 +164,11 @@ run_cmd() {
         fi
     fi
     rm -f "$tmpfile"
+    RUN_CMD_TMP=""
     return $exit_code
 }
 
-# ---------- Проверка прав и зависимостей ----------
-if [[ $EUID -ne 0 ]]; then
-    error "Скрипт нужно запускать от root (через sudo)."
-    exit 1
-fi
-
-if ! command -v netplan &>/dev/null; then
-    error "Утилита netplan не найдена. Установите: apt install netplan.io"
-    exit 1
-fi
-
-# FIX #3: Выделенный файл скрипта — всегда работаем только с ним
-NETPLAN_FILE="/etc/netplan/99-static-ips.yaml"
-
+# FIX #4: пакетные операции — БЕЗ timeout, с ожиданием блокировки dpkg
 check_python() {
     if ! command -v python3 &>/dev/null; then
         error "Python 3 не найден."
@@ -102,10 +176,15 @@ check_python() {
     fi
     if ! python3 -c "import yaml" 2>/dev/null; then
         warn "Модуль PyYAML не установлен. Устанавливаю..."
-        run_cmd "Обновление списков пакетов" 60 no apt update -qq
-        run_cmd "Установка python3-yaml" 60 no apt install -y -qq python3-yaml
+        export DEBIAN_FRONTEND=noninteractive
+        info "Обновление списков пакетов (это может занять время)..."
+        apt-get -o DPkg::Lock::Timeout=300 update -qq \
+            || warn "apt update не удался — пробую установку из кэша."
+        info "Установка python3-yaml..."
+        apt-get -o DPkg::Lock::Timeout=300 install -y -qq python3-yaml \
+            || error "apt install python3-yaml завершился с ошибкой."
         if ! python3 -c "import yaml" 2>/dev/null; then
-            error "Не удалось установить PyYAML."
+            error "Не удалось установить PyYAML. Установите вручную: apt install python3-yaml"
             exit 1
         fi
     fi
@@ -113,9 +192,9 @@ check_python() {
 check_python
 
 # ---------- Python-хелпер ----------
-# FIX #5: коды возврата — 0=OK, 1=не найдено, 2=ошибка YAML/аргументов
+# Коды возврата: 0=OK, 1=не найдено, 2=ошибка YAML/аргументов
 PYTHON_HELPER=$(cat <<'PYEOF'
-import sys, yaml, os, glob
+import sys, yaml, os, tempfile
 
 def load(path):
     if not os.path.exists(path):
@@ -127,14 +206,24 @@ def load(path):
         print(f"ERROR: Ошибка парсинга YAML в {path}: {e}", file=sys.stderr)
         sys.exit(2)
 
+# FIX #6: атомарная запись — временный файл в том же каталоге + os.replace
 def save(path, cfg):
-    with open(path, "w") as f:
-        # FIX #4: sort_keys=False с fallback для PyYAML < 5.1
+    directory = os.path.dirname(path) or "."
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix=".netplan-tmp-")
+    try:
+        with os.fdopen(fd, "w") as f:
+            try:
+                yaml.safe_dump(cfg, f, default_flow_style=False, sort_keys=False)
+            except TypeError:
+                yaml.safe_dump(cfg, f, default_flow_style=False)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except BaseException:
         try:
-            yaml.safe_dump(cfg, f, default_flow_style=False, sort_keys=False)
-        except TypeError:
-            yaml.safe_dump(cfg, f, default_flow_style=False)
-    os.chmod(path, 0o600)
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 if len(sys.argv) < 3:
     print("ERROR: слишком мало аргументов", file=sys.stderr)
@@ -144,9 +233,11 @@ action = sys.argv[1]
 path   = sys.argv[2]
 cfg    = load(path)
 
+# Проверка СТРУКТУРЫ (полная проверка синтаксиса — netplan generate в bash)
 if action == "validate":
-    if "network" not in cfg:
-        print("ERROR: отсутствует раздел 'network'", file=sys.stderr)
+    net = cfg.get("network")
+    if not isinstance(net, dict):
+        print("ERROR: отсутствует или некорректен раздел 'network'", file=sys.stderr)
         sys.exit(1)
     print("OK")
     sys.exit(0)
@@ -182,14 +273,14 @@ if action == "set_dns":
     iface = sys.argv[3]
     mode = sys.argv[4]
     dns_list = sys.argv[5:]
-    
+
     net = cfg.setdefault("network", {})
     eth = net.setdefault("ethernets", {})
     if_cfg = eth.setdefault(iface, {})
     ns = if_cfg.setdefault("nameservers", {})
-    
+
     current_addrs = ns.get("addresses", []) or []
-    
+
     if mode == "append":
         for d in dns_list:
             if d not in current_addrs:
@@ -199,7 +290,7 @@ if action == "set_dns":
     else:
         ns["addresses"] = list(dns_list)
         print(f"DNS для {iface} заменены на: {', '.join(dns_list)}")
-        
+
     save(path, cfg)
     sys.exit(0)
 
@@ -221,7 +312,6 @@ if len(sys.argv) < 4:
 
 iface = sys.argv[3]
 
-# FIX #5: check_iface возвращает 0=найден, 1=не найден, 2=ошибка YAML
 if action == "check_iface":
     eth = (cfg.get("network", {}) or {}).get("ethernets", {}) or {}
     sys.exit(0 if iface in eth else 1)
@@ -283,6 +373,10 @@ if action == "count_ips":
     sys.exit(0)
 
 if action == "remove_ip":
+    # FIX #18: проверка аргумента до обращения
+    if len(sys.argv) < 5:
+        print("ERROR: не указан IP для удаления", file=sys.stderr)
+        sys.exit(2)
     net = cfg.setdefault("network", {})
     eth = net.setdefault("ethernets", {})
     if_cfg = eth.setdefault(iface, {})
@@ -311,19 +405,8 @@ if action == "remove_iface":
         sys.exit(1)
     sys.exit(0)
 
-# FIX #3: поиск файла, где описан интерфейс (для отображения статуса)
-if action == "find_iface_file":
-    for f in sorted(glob.glob("/etc/netplan/*.yaml")):
-        try:
-            with open(f) as fh:
-                c = yaml.safe_load(fh) or {}
-            eth = (c.get("network", {}) or {}).get("ethernets", {}) or {}
-            if iface in eth:
-                print(f)
-                sys.exit(0)
-        except Exception:
-            pass
-    sys.exit(1)
+print(f"ERROR: неизвестное действие {action}", file=sys.stderr)
+sys.exit(2)
 PYEOF
 )
 
@@ -352,17 +435,13 @@ declare -A DNS_IPV6=(
 
 # ---------- Утилиты ----------
 
-# FIX #2: обрезка @... (veth123@if2 → veth123) и фильтрация виртуальных
+# FIX #5: префиксы БЕЗ хвостового якоря — docker0/veth*/wg0/tun0/virbr0/br-* фильтруются
 get_interfaces() {
     ip -o link show | awk -F': ' '{
         split($2, a, "@");
         name = a[1];
-        if (name !~ /^(lo|docker|veth|br-|br[0-9]+|virbr|tun|tap|wg|bond|team)$/) print name
+        if (name !~ /^(lo$|docker|veth|br-|br[0-9]|virbr|tun|tap|wg|bond|team|dummy|lxc|cni|flannel|cali)/) print name
     }'
-}
-
-find_any_netplan_file() {
-    find /etc/netplan -maxdepth 1 -name '*.yaml' -type f 2>/dev/null | sort | head -n 1
 }
 
 ensure_netplan_file() {
@@ -371,24 +450,33 @@ ensure_netplan_file() {
         if grep -qE "renderer:[[:space:]]*NetworkManager" /etc/netplan/*.yaml 2>/dev/null; then
             renderer="NetworkManager"
         fi
-        
+
         info_stderr "Создаю выделенный файл $NETPLAN_FILE"
-        cat > "$NETPLAN_FILE" <<EOF
+        # FIX #11: файл сразу создаётся с правами 600 (umask 077)
+        ( umask 077; cat > "$NETPLAN_FILE" <<EOF
 network:
   version: 2
   renderer: $renderer
   ethernets: {}
 EOF
+        )
         chmod 600 "$NETPLAN_FILE"
     fi
     printf '%s\n' "$NETPLAN_FILE"
 }
 
+# FIX #6: результат создания бэкапа проверяется вызывающей стороной
 create_backup() {
     local src="$1"
     local dst="$2"
-    install -m 600 "$src" "$dst"
-    find /etc/netplan -maxdepth 1 -name '*.bak.[0-9][0-9][0-9][0-9]*' -type f -mtime +30 -delete 2>/dev/null || true
+    install -m 600 "$src" "$dst" || return 1
+    find /etc/netplan -maxdepth 1 -name '*.bak.[0-9]*' -type f -mtime +30 -delete 2>/dev/null || true
+    return 0
+}
+
+# FIX #11: уникальное имя бэкапа (секунды + PID)
+backup_name() {
+    printf '%s.bak.%s.%s\n' "$1" "$(date +%Y%m%d-%H%M%S)" "$$"
 }
 
 get_active_dns() {
@@ -415,10 +503,15 @@ is_valid_ipv4() {
     return 0
 }
 
+# FIX #12: для СТАТИЧЕСКИХ адресов запрещены /0, loopback (127.x) и multicast (>=224)
 is_valid_cidr() {
     local cidr="$1"
-    [[ "$cidr" =~ ^(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})/([0-9]|[12][0-9]|3[0-2])$ ]] || return 1
-    is_valid_ipv4 "${cidr%/*}"
+    [[ "$cidr" =~ ^(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})/([1-9]|[12][0-9]|3[0-2])$ ]] || return 1
+    local ip_part="${cidr%/*}"
+    is_valid_ipv4 "$ip_part" || return 1
+    local first="${ip_part%%.*}"
+    (( first != 127 && first < 224 )) || return 1
+    return 0
 }
 
 is_valid_ipv6() {
@@ -432,45 +525,95 @@ except (ValueError, IndexError):
     sys.exit(1)' "$ip_addr" 2>/dev/null
 }
 
-get_ssh_ip() {
-    if [[ -n "${SSH_CONNECTION:-}" ]]; then
-        echo "$SSH_CONNECTION" | awk '{print $3}'
-    elif [[ -n "${SSH_CLIENT:-}" ]]; then
-        echo "${SSH_CLIENT}" | awk '{print $1}'
+# FIX #12: IPv6-статика с префиксом; запрещены /0, loopback, multicast, link-local
+is_valid_ipv6_cidr() {
+    local cidr="$1"
+    [[ "$cidr" == */* ]] || return 1
+    python3 -c 'import ipaddress,sys
+try:
+    i = ipaddress.IPv6Interface(sys.argv[1])
+except (ValueError, IndexError):
+    sys.exit(1)
+ip = i.ip
+if i.network.prefixlen == 0 or ip.is_loopback or ip.is_multicast or ip.is_unspecified or ip.is_link_local:
+    sys.exit(1)
+sys.exit(0)' "$cidr" 2>/dev/null
+}
+
+# FIX #1: IP активных SSH-сессий, работает и под sudo (где SSH_* вырезаны).
+# Возвращает список локальных адресов; IPv6 корректно очищается от порта/скобок.
+get_ssh_ips() {
+    {
+        if [[ -n "${SSH_CONNECTION:-}" ]]; then
+            awk '{print $3}' <<< "$SSH_CONNECTION"
+        fi
+        ss -tnp 2>/dev/null \
+            | awk '$1=="ESTAB" && /sshd/ {print $4}' \
+            | rev | cut -d: -f2- | rev | tr -d '[]' || true
+    } | grep -v '^$' | sort -u || true
+}
+
+# FIX #9: cloud-init может конфликтовать с нашей статикой
+check_cloud_init() {
+    local ci_file="/etc/netplan/50-cloud-init.yaml"
+    local disable_file="/etc/cloud/cloud.cfg.d/99-disable-network-config.cfg"
+    if [[ -f "$ci_file" ]] && [[ ! -f "$disable_file" ]] && command -v cloud-init &>/dev/null; then
+        warn "Обнаружен netplan-файл cloud-init: $ci_file"
+        warn "cloud-init может пересоздать его и конфликтовать с нашими настройками."
+        local ans
+        safe_read -p "Отключить управление сетью cloud-init (рекомендуется для статики)? (y/N): " ans || return 0
+        if [[ "${ans,,}" == "y" ]]; then
+            if printf 'network: {config: disabled}\n' > "$disable_file" 2>/dev/null; then
+                info "Создан $disable_file — cloud-init больше не трогает сеть."
+            else
+                warn "Не удалось создать $disable_file (каталог отсутствует?)."
+            fi
+        else
+            warn "Оставлено как есть. Возможен конфликт при пересоздании 50-cloud-init.yaml."
+        fi
+    fi
+}
+
+# Восстановление файла БЕЗ netplan apply (конфиг ещё не применялся) — FIX #7
+restore_file_only() {
+    local backup="$1" file="$2"
+    if install -m 600 "$backup" "$file"; then
+        clear_dirty
+        info "Файл восстановлен из бэкапа (изменения не применялись): $backup"
     else
-        local current_tty=$(tty 2>/dev/null | sed 's|/dev/||')
-        ss -tnp 2>/dev/null | grep "ssh" | grep "$current_tty" | awk '{print $5}' | cut -d: -f1 | head -n 1
+        error "НЕ удалось восстановить $file из $backup!"
     fi
 }
 
 # ---------- Безопасное применение Netplan ----------
-# FIX #1: trap с откатом вместо trap - INT
 apply_netplan_safely() {
     local netplan_file="$1"
     local backup="$2"
     local mode="${3:-try}"
+    local errfile
+    errfile=$(mktemp)
 
+    # FIX: неинтерактивный stdin — НЕ применяем молча опасный apply
     if [[ "$mode" == "try" && ! -t 0 ]]; then
-        warn "netplan try требует интерактивный stdin, переключаюсь на apply."
-        mode="apply"
+        warn "netplan try требует интерактивный stdin — изменения НЕ применяются."
+        rm -f "$errfile"
+        restore_file_only "$backup" "$netplan_file"
+        return 1
     fi
 
-    if [[ "$mode" == "try" ]]; then
-        info "Проверка синтаксиса..."
-        local errfile
-        errfile=$(mktemp)
-        
-        if ! netplan generate 2>"$errfile"; then
-            error "netplan generate не прошёл. Проверьте вывод:"
-            sed 's/^/  /' "$errfile"
-            warn "Восстанавливаю резервную копию и откатываю изменения..."
-            install -m 600 "$backup" "$netplan_file"
-            netplan apply 2>/dev/null || true
-            rm -f "$errfile"
-            return 1
-        fi
+    # FIX #8: настоящая проверка синтаксиса перед ОБОИМИ режимами
+    info "Проверка конфигурации (netplan generate)..."
+    if ! netplan generate 2>"$errfile"; then
+        error "netplan generate не прошёл. Проверьте вывод:"
+        sed 's/^/  /' "$errfile"
         rm -f "$errfile"
+        warn "Восстанавливаю файл из бэкапа (конфиг не применялся)..."
+        restore_file_only "$backup" "$netplan_file"
+        return 1
+    fi
+    rm -f "$errfile"
 
+    if [[ "$mode" == "try" ]]; then
         echo
         echo -e "${YELLOW}>>> Внимание: 'netplan try' применит конфиг на 120 секунд.${NC}"
         echo -e "${YELLOW}>>> Если связь по SSH пропадёт — НЕ подтверждайте, изменения откатятся сами.${NC}"
@@ -478,32 +621,51 @@ apply_netplan_safely() {
         echo -e "${YELLOW}>>> Ctrl+C — отмена с откатом бэкапа.${NC}"
         echo
 
-        # FIX #1: сохраняем текущий trap и ставим обработчик с откатом
-        local saved_trap
-        saved_trap=$(trap -p INT 2>/dev/null || true)
-        trap 'error "Прервано пользователем. Откатываю изменения..."; install -m 600 "'"$backup"'" "'"$netplan_file"'" 2>/dev/null; netplan apply 2>/dev/null || true; exit 130' INT
+        # FIX #2: обработчик с откатом на INT, TERM и HUP (обрыв связи)
+        local sig_trap='echo; error "Прервано во время netplan try. Откатываю файл и применяю исходный конфиг..."; install -m 600 "'"$backup"'" "'"$netplan_file"'" 2>/dev/null; netplan apply 2>/dev/null || true; exit 130'
+        trap "$sig_trap" INT TERM HUP
 
         if netplan try --timeout 120; then
+            set_global_traps
+            clear_dirty
             ok "Конфигурация применена и подтверждена."
-            eval "$saved_trap"
             return 0
         else
+            set_global_traps
             error "Конфиг не подтверждён или отменён. Выполняю принудительный откат..."
-            eval "$saved_trap"
-            if [[ -n "$backup" && -f "$backup" ]]; then
-                install -m 600 "$backup" "$netplan_file"
-                netplan apply 2>/dev/null || true
-                info "Восстановлен бэкап: $backup"
+            if [[ -n "$backup" && -f "$backup" ]] && install -m 600 "$backup" "$netplan_file"; then
+                # FIX #7: ошибки откаточного apply НЕ подавляются
+                if netplan apply; then
+                    info "Восстановлен и применён бэкап: $backup"
+                else
+                    error "netplan apply после отката вернул ошибку — проверьте сеть вручную!"
+                fi
+                clear_dirty
+            else
+                error "Не удалось восстановить файл из $backup!"
             fi
             return 1
         fi
     else
-        if run_cmd "Применение настроек (netplan apply)" 60 no netplan apply; then
+        # FIX #4: netplan apply — без timeout (нельзя обрывать на середине)
+        info "Применение настроек (netplan apply)..."
+        errfile=$(mktemp)
+        if netplan apply 2>"$errfile"; then
+            rm -f "$errfile"
+            clear_dirty
+            ok "netplan apply выполнен."
             return 0
         else
-            warn "netplan apply не сработал. Восстанавливаю резервную копию..."
-            install -m 600 "$backup" "$netplan_file"
-            netplan apply 2>/dev/null || true
+            error "netplan apply не сработал:"
+            sed 's/^/  /' "$errfile"
+            rm -f "$errfile"
+            warn "Восстанавливаю резервную копию и применяю её..."
+            if install -m 600 "$backup" "$netplan_file"; then
+                netplan apply || error "Повторный netplan apply тоже вернул ошибку — проверьте вручную!"
+                clear_dirty
+            else
+                error "Не удалось восстановить файл из $backup!"
+            fi
             return 1
         fi
     fi
@@ -525,10 +687,9 @@ show_initial_status() {
             echo -e "   ${YELLOW}Активные IP:${NC} (нет)"
         fi
 
-        # FIX #5: различаем ошибку YAML и отсутствие интерфейса
         local py_rc=0
         python3 -c "$PYTHON_HELPER" check_iface "$NETPLAN_FILE" "$iface" 2>/dev/null || py_rc=$?
-        
+
         if [[ $py_rc -eq 2 ]]; then
             echo -e "   ${RED}⚠ Ошибка YAML в $NETPLAN_FILE — проверьте файл вручную${NC}"
         elif [[ $py_rc -eq 0 ]]; then
@@ -538,8 +699,9 @@ show_initial_status() {
                 echo -e "   ${CYAN}IP в $NETPLAN_FILE:${NC} $netplan_ips"
             fi
 
+            # FIX #12: точное сравнение имени интерфейса (без regex-метасимволов)
             local netplan_dns
-            netplan_dns=$(python3 -c "$PYTHON_HELPER" get_dns "$NETPLAN_FILE" 2>/dev/null | grep "^$iface|" | cut -d'|' -f2)
+            netplan_dns=$(python3 -c "$PYTHON_HELPER" get_dns "$NETPLAN_FILE" 2>/dev/null | awk -F'|' -v i="$iface" '$1==i {print $2; exit}')
             if [[ -n "$netplan_dns" ]]; then
                 echo -e "   ${MAGENTA}DNS в $NETPLAN_FILE:${NC} ${netplan_dns//,/ }"
             else
@@ -594,8 +756,9 @@ select_interface() {
     while true; do
         local choice
         safe_read -p "Выберите номер интерфейса [1-${#ifaces[@]}]: " choice || return 1
-        if [[ "$choice" =~ ^[0-9]+$ ]] && (( choice >= 1 && choice <= ${#ifaces[@]} )); then
-            SELECTED_IFACE="${ifaces[$((choice-1))]}"
+        # FIX #10: 10#-арифметика + лимит длины (защита от "08" и переполнения)
+        if [[ "$choice" =~ ^[0-9]{1,9}$ ]] && (( 10#$choice >= 1 && 10#$choice <= ${#ifaces[@]} )); then
+            SELECTED_IFACE="${ifaces[$((10#$choice-1))]}"
             info "Выбран интерфейс: $SELECTED_IFACE"
             return 0
         else
@@ -606,7 +769,7 @@ select_interface() {
 
 input_ips() {
     header "Ввод IP-адресов"
-    echo -e "${YELLOW}Введите IP с маской (например, 192.168.1.100/24).${NC}"
+    echo -e "${YELLOW}Введите IP с маской: IPv4 (192.168.1.100/24) или IPv6 (2001:db8::10/64).${NC}"
     echo -e "${YELLOW}Пустая строка — завершение ввода.${NC}\n"
 
     local ips=()
@@ -615,13 +778,15 @@ input_ips() {
         local ip_addr
         safe_read -p "IP #$counter (или Enter): " ip_addr || return 1
         [[ -z "$ip_addr" ]] && break
-        if ! is_valid_cidr "$ip_addr"; then
-            warn "Некорректный формат. Используйте: 192.168.1.100/24 (маска 0-32, без ведущих нулей)."
-            continue
+        # FIX #12: поддержка IPv6-статики
+        if is_valid_cidr "$ip_addr" || is_valid_ipv6_cidr "$ip_addr"; then
+            ips+=("$ip_addr")
+            info "Добавлен в список: $ip_addr"
+            ((counter++))
+        else
+            warn "Некорректный формат. Примеры: 192.168.1.100/24, 2001:db8::10/64."
+            warn "Запрещены: /0, loopback, multicast, ведущие нули, IPv6 link-local."
         fi
-        ips+=("$ip_addr")
-        info "Добавлен в список: $ip_addr"
-        ((counter++))
     done
 
     if [[ ${#ips[@]} -eq 0 ]]; then
@@ -660,41 +825,50 @@ add_ips_to_netplan() {
     local netplan_file
     netplan_file=$(ensure_netplan_file)
 
-    local backup="${netplan_file}.bak.$(date +%Y%m%d-%H%M%S)"
-    create_backup "$netplan_file" "$backup"
-    info "Бэкап создан: $backup"
-
-    # FIX #5: различаем ошибку YAML и отсутствие интерфейса
-    local py_rc=0
-    python3 -c "$PYTHON_HELPER" check_iface "$netplan_file" "$iface" 2>/dev/null || py_rc=$?
-    
-    if [[ $py_rc -eq 2 ]]; then
-        error "Ошибка парсинга YAML в $netplan_file. Откат..."
-        install -m 600 "$backup" "$netplan_file"
+    local backup
+    backup=$(backup_name "$netplan_file")
+    # FIX #6: бэкап обязателен — без него не работаем
+    if ! create_backup "$netplan_file" "$backup"; then
+        error "Не удалось создать бэкап — операция отменена."
         return 1
     fi
-    
+    info "Бэкап создан: $backup"
+    mark_dirty "$netplan_file" "$backup"
+
+    local py_rc=0
+    python3 -c "$PYTHON_HELPER" check_iface "$netplan_file" "$iface" 2>/dev/null || py_rc=$?
+
+    if [[ $py_rc -eq 2 ]]; then
+        error "Ошибка парсинга YAML в $netplan_file."
+        restore_file_only "$backup" "$netplan_file"
+        return 1
+    fi
+
     if [[ $py_rc -eq 1 ]]; then
         warn "Интерфейс '$iface' не описан в выделенном файле $netplan_file."
         echo "  Как настроить интерфейс?"
-        echo -e "    ${GREEN}1${NC}) Только статика (dhcp4: false) — рекомендуется"
+        # FIX: безопасный вариант по умолчанию — не трогать dhcp
+        echo -e "    ${GREEN}1${NC}) Не менять dhcp (наследовать из других файлов) — рекомендуется для доп. IP"
         echo -e "    ${GREEN}2${NC}) Статика + DHCP одновременно"
-        echo -e "    ${GREEN}3${NC}) Не задавать dhcp4/dhcp6 (наследовать из других файлов)"
+        echo -e "    ${YELLOW}3${NC}) Только статика (dhcp4: false) — ОПАСНО на DHCP-интерфейсе: может оборвать связь!"
         echo -e "    ${RED}0${NC}) Отмена"
         local dhcp_choice
-        safe_read -p "Выбор [0-3]: " dhcp_choice || return 1
-        
+        safe_read -p "Выбор [1]: " dhcp_choice || { restore_file_only "$backup" "$netplan_file"; return 1; }
+        dhcp_choice=${dhcp_choice:-1}
+
         local iface_ok=0
         case "$dhcp_choice" in
-            1) python3 -c "$PYTHON_HELPER" add_iface "$netplan_file" "$iface" no && iface_ok=1 ;;
+            1) python3 -c "$PYTHON_HELPER" add_iface "$netplan_file" "$iface" keep && iface_ok=1 ;;
             2) python3 -c "$PYTHON_HELPER" add_iface "$netplan_file" "$iface" yes && iface_ok=1 ;;
-            3) python3 -c "$PYTHON_HELPER" add_iface "$netplan_file" "$iface" keep && iface_ok=1 ;;
-            0|*) info "Отменено."; install -m 600 "$backup" "$netplan_file"; return 1 ;;
+            3)
+                warn "Вы выбрали отключение DHCP. Убедитесь, что у интерфейса есть статический адрес!"
+                python3 -c "$PYTHON_HELPER" add_iface "$netplan_file" "$iface" no && iface_ok=1
+                ;;
+            0|*) info "Отменено."; restore_file_only "$backup" "$netplan_file"; return 1 ;;
         esac
         if [[ $iface_ok -ne 1 ]]; then
-            error "Ошибка создания секции интерфейса. Откат..."
-            install -m 600 "$backup" "$netplan_file"
-            netplan apply 2>/dev/null || true
+            error "Ошибка создания секции интерфейса."
+            restore_file_only "$backup" "$netplan_file"
             return 1
         fi
         info "Базовая запись для $iface создана."
@@ -702,46 +876,44 @@ add_ips_to_netplan() {
 
     info "Изменение конфигурации:"
     if ! python3 -c "$PYTHON_HELPER" add_ips "$netplan_file" "$iface" "${ips[@]}"; then
-        error "Ошибка при добавлении IP в конфигурацию. Откат..."
-        install -m 600 "$backup" "$netplan_file"
-        netplan apply 2>/dev/null || true
+        error "Ошибка при добавлении IP в конфигурацию."
+        restore_file_only "$backup" "$netplan_file"
         return 1
     fi
 
     if ! python3 -c "$PYTHON_HELPER" validate "$netplan_file"; then
-        error "Ошибка в нашем YAML! Откатываю бэкап..."
-        install -m 600 "$backup" "$netplan_file"
-        netplan apply 2>/dev/null || true
+        error "Некорректная структура YAML!"
+        restore_file_only "$backup" "$netplan_file"
         return 1
     fi
-    info "✓ Синтаксис корректен"
+    info "✓ Структура YAML корректна (полная проверка — netplan generate перед применением)"
 
     echo
     echo -e "  ${GREEN}1${NC}) Безопасно: 'netplan try' с автооткатом через 120 сек (рекомендуется)"
-    echo -e "  ${GREEN}2${NC}) Обычно: 'netplan apply' (без отката, быстрее)"
+    echo -e "  ${GREEN}2${NC}) Обычно: 'netplan apply' (без интерактивного отката)"
     echo -e "  ${GREEN}3${NC}) Не применять сейчас (только сохранить в файл)"
     local apply_choice
-    safe_read -p "Выбор [1]: " apply_choice || return 1
+    safe_read -p "Выбор [1]: " apply_choice || { restore_file_only "$backup" "$netplan_file"; return 1; }
     apply_choice=${apply_choice:-1}
 
     local result="failed"
     case "$apply_choice" in
         1) apply_netplan_safely "$netplan_file" "$backup" try && result="applied" ;;
-        2) 
-            if apply_netplan_safely "$netplan_file" "$backup" apply; then
-                result="applied"
-            else
-                result="failed"
-            fi
-            ;;
+        2) apply_netplan_safely "$netplan_file" "$backup" apply && result="applied" ;;
         3) result="saved" ;;
         *) result="bad_choice" ;;
     esac
 
     case "$result" in
         applied) info "✅ Конфигурация обновлена!" ;;
-        saved)   info "💾 Изменения сохранены. Примените: sudo netplan apply" ;;
-        bad_choice) warn "⚠ Некорректный выбор. Примените вручную: sudo netplan apply" ;;
+        saved)
+            clear_dirty
+            info "💾 Изменения сохранены и применятся при перезагрузке или: sudo netplan apply"
+            ;;
+        bad_choice)
+            clear_dirty
+            warn "⚠ Некорректный выбор. Файл изменён; примените вручную: sudo netplan apply"
+            ;;
         failed)  warn "⚠ Изменения не применены (произошёл откат к резервной копии)." ;;
     esac
 }
@@ -777,20 +949,23 @@ remove_ip_from_netplan() {
     while true; do
         safe_read -p "Выберите номер для удаления [0-${#addrs[@]}]: " choice || return 1
         [[ "$choice" == "0" ]] && { info "Отмена."; return 0; }
-        if [[ "$choice" =~ ^[0-9]+$ ]] && (( choice >= 1 && choice <= ${#addrs[@]} )); then
+        # FIX #10
+        if [[ "$choice" =~ ^[0-9]{1,9}$ ]] && (( 10#$choice >= 1 && 10#$choice <= ${#addrs[@]} )); then
             break
         fi
         warn "Некорректный выбор."
     done
 
-    local ip_to_remove="${addrs[$((choice-1))]}"
+    local ip_to_remove="${addrs[$((10#$choice-1))]}"
     local remove_whole_section="n"
 
+    # FIX #1: проверка по ВСЕМ локальным адресам активных SSH-сессий
     local ip_only="${ip_to_remove%/*}"
-    local ssh_ip
-    ssh_ip=$(get_ssh_ip)
-    if [[ -n "$ssh_ip" && "$ip_only" == "$ssh_ip" ]]; then
-        error "⚠ Вы пытаетесь удалить IP, через который подключены по SSH: $ssh_ip"
+    local ssh_ips
+    ssh_ips=$(get_ssh_ips)
+    if [[ -n "$ssh_ips" ]] && grep -qxF "$ip_only" <<< "$ssh_ips"; then
+        error "⚠ IP $ip_only используется активной SSH-сессией (возможно, вашей текущей)!"
+        error "  Его удаление, скорее всего, оборвёт подключение."
         local force
         safe_read -p "Введите YES заглавными буквами для подтверждения: " force || return 1
         [[ "$force" == "YES" ]] || { info "Отменено."; return 0; }
@@ -819,40 +994,42 @@ remove_ip_from_netplan() {
     safe_read -p "Продолжить? (y/N): " confirm || return 1
     [[ "${confirm,,}" != "y" ]] && { info "Отменено."; return 0; }
 
-    local backup="${netplan_file}.bak.$(date +%Y%m%d-%H%M%S)"
-    create_backup "$netplan_file" "$backup"
+    local backup
+    backup=$(backup_name "$netplan_file")
+    if ! create_backup "$netplan_file" "$backup"; then
+        error "Не удалось создать бэкап — операция отменена."
+        return 1
+    fi
     info "Бэкап создан: $backup"
+    mark_dirty "$netplan_file" "$backup"
 
     if [[ "$remove_whole_section" == "y" ]]; then
         if ! python3 -c "$PYTHON_HELPER" remove_iface "$netplan_file" "$iface"; then
-            error "Python-хелпер вернул ошибку. Откат."
-            install -m 600 "$backup" "$netplan_file"
-            netplan apply 2>/dev/null || true
+            error "Python-хелпер вернул ошибку."
+            restore_file_only "$backup" "$netplan_file"
             return 1
         fi
     else
         if ! python3 -c "$PYTHON_HELPER" remove_ip "$netplan_file" "$iface" "$ip_to_remove"; then
-            error "Python-хелпер вернул ошибку. Откат."
-            install -m 600 "$backup" "$netplan_file"
-            netplan apply 2>/dev/null || true
+            error "Python-хелпер вернул ошибку."
+            restore_file_only "$backup" "$netplan_file"
             return 1
         fi
     fi
 
     if ! python3 -c "$PYTHON_HELPER" validate "$netplan_file"; then
-        error "Ошибка синтаксиса! Откатываю бэкап..."
-        install -m 600 "$backup" "$netplan_file"
-        netplan apply 2>/dev/null || true
+        error "Некорректная структура YAML!"
+        restore_file_only "$backup" "$netplan_file"
         return 1
     fi
-    info "✓ Синтаксис корректен"
+    info "✓ Структура YAML корректна (полная проверка — netplan generate перед применением)"
 
     echo
     echo -e "  ${GREEN}1${NC}) Безопасно: 'netplan try' с автооткатом"
     echo -e "  ${GREEN}2${NC}) Обычно: 'netplan apply'"
     echo -e "  ${GREEN}3${NC}) Не применять сейчас"
     local apply_choice
-    safe_read -p "Выбор [1]: " apply_choice || return 1
+    safe_read -p "Выбор [1]: " apply_choice || { restore_file_only "$backup" "$netplan_file"; return 1; }
     apply_choice=${apply_choice:-1}
 
     local result="failed"
@@ -883,8 +1060,14 @@ remove_ip_from_netplan() {
 
     case "$result" in
         applied) info "✅ IP $ip_to_remove удалён!" ;;
-        saved)   info "💾 Изменения сохранены. Примените: sudo netplan apply" ;;
-        bad_choice) warn "⚠ Некорректный выбор. Примените вручную: sudo netplan apply" ;;
+        saved)
+            clear_dirty
+            info "💾 Изменения сохранены и применятся при перезагрузке или: sudo netplan apply"
+            ;;
+        bad_choice)
+            clear_dirty
+            warn "⚠ Некорректный выбор. Файл изменён; примените вручную: sudo netplan apply"
+            ;;
         failed)  warn "⚠ Откат. IP остался в конфиге." ;;
     esac
 }
@@ -942,9 +1125,9 @@ apply_dns_to_netplan() {
     local netplan_file
     netplan_file=$(ensure_netplan_file)
 
-    # Проверяем, есть ли уже DNS для этого интерфейса в выделенном файле
+    # FIX #12: точное сравнение интерфейса
     local existing_dns
-    existing_dns=$(python3 -c "$PYTHON_HELPER" get_dns "$netplan_file" 2>/dev/null | grep "^$iface|" | cut -d'|' -f2)
+    existing_dns=$(python3 -c "$PYTHON_HELPER" get_dns "$netplan_file" 2>/dev/null | awk -F'|' -v i="$iface" '$1==i {print $2; exit}')
 
     local mode="replace"
     if [[ -n "$existing_dns" ]]; then
@@ -964,61 +1147,72 @@ apply_dns_to_netplan() {
         esac
     fi
 
-    # Бэкап создаётся ДО любых модификаций
-    local backup="${netplan_file}.bak.$(date +%Y%m%d-%H%M%S)"
-    create_backup "$netplan_file" "$backup"
-    info "Бэкап создан: $backup"
-
-    # FIX #5: различаем ошибку YAML и отсутствие интерфейса
-    local py_rc=0
-    python3 -c "$PYTHON_HELPER" check_iface "$netplan_file" "$iface" 2>/dev/null || py_rc=$?
-    
-    if [[ $py_rc -eq 2 ]]; then
-        error "Ошибка парсинга YAML в $netplan_file. Откат..."
-        install -m 600 "$backup" "$netplan_file"
+    local backup
+    backup=$(backup_name "$netplan_file")
+    if ! create_backup "$netplan_file" "$backup"; then
+        error "Не удалось создать бэкап — операция отменена."
         return 1
     fi
-    
+    info "Бэкап создан: $backup"
+    mark_dirty "$netplan_file" "$backup"
+
+    local py_rc=0
+    python3 -c "$PYTHON_HELPER" check_iface "$netplan_file" "$iface" 2>/dev/null || py_rc=$?
+
+    if [[ $py_rc -eq 2 ]]; then
+        error "Ошибка парсинга YAML в $netplan_file."
+        restore_file_only "$backup" "$netplan_file"
+        return 1
+    fi
+
     if [[ $py_rc -eq 1 ]]; then
         warn "Интерфейс '$iface' не описан в выделенном файле $netplan_file."
-        local ans
-        safe_read -p "Создать секцию с dhcp4: false (только статика)? (Y/n): " ans || return 1
-        if [[ "${ans,,}" != "n" ]]; then
-            if ! python3 -c "$PYTHON_HELPER" add_iface "$netplan_file" "$iface" no; then
-                error "Ошибка создания секции интерфейса. Откат..."
-                install -m 600 "$backup" "$netplan_file"
-                netplan apply 2>/dev/null || true
-                return 1
-            fi
-        else
-            install -m 600 "$backup" "$netplan_file"
+        # FIX #3: для DNS по умолчанию НЕ трогаем dhcp — без риска потерять адрес
+        echo "  Для смены DNS менять режим DHCP не нужно."
+        echo -e "  ${GREEN}1${NC}) Создать секцию БЕЗ dhcp-ключей (рекомендуется, безопасно)"
+        echo -e "  ${YELLOW}2${NC}) Создать с dhcp4: false (только если интерфейс уже статический!)${NC}"
+        echo -e "  ${RED}0${NC}) Отмена"
+        local sec_choice
+        safe_read -p "Выбор [1]: " sec_choice || { restore_file_only "$backup" "$netplan_file"; return 1; }
+        sec_choice=${sec_choice:-1}
+
+        local iface_ok=0
+        case "$sec_choice" in
+            1) python3 -c "$PYTHON_HELPER" add_iface "$netplan_file" "$iface" keep && iface_ok=1 ;;
+            2)
+                warn "Отключение DHCP может лишить интерфейс адреса и оборвать связь!"
+                python3 -c "$PYTHON_HELPER" add_iface "$netplan_file" "$iface" no && iface_ok=1
+                ;;
+            0|*) info "Отменено."; restore_file_only "$backup" "$netplan_file"; return 1 ;;
+        esac
+        if [[ $iface_ok -ne 1 ]]; then
+            error "Ошибка создания секции интерфейса."
+            restore_file_only "$backup" "$netplan_file"
             return 1
         fi
     fi
 
     info "Применяю изменения DNS (режим: $mode)..."
-    
+
     if ! python3 -c "$PYTHON_HELPER" set_dns "$netplan_file" "$iface" "$mode" "${dns_list[@]}"; then
-        error "Ошибка при установке DNS. Откат..."
-        install -m 600 "$backup" "$netplan_file"
-        netplan apply 2>/dev/null || true
+        error "Ошибка при установке DNS."
+        restore_file_only "$backup" "$netplan_file"
         return 1
     fi
 
     if ! python3 -c "$PYTHON_HELPER" validate "$netplan_file"; then
-        error "Ошибка в YAML! Откатываю бэкап..."
-        install -m 600 "$backup" "$netplan_file"
-        netplan apply 2>/dev/null || true
+        error "Некорректная структура YAML!"
+        restore_file_only "$backup" "$netplan_file"
         return 1
     fi
-    info "✓ Синтаксис корректен"
+    info "✓ Структура YAML корректна (полная проверка — netplan generate перед применением)"
 
     echo
     echo -e "  ${GREEN}1${NC}) Безопасно: 'netplan try'"
     echo -e "  ${GREEN}2${NC}) Обычно: 'netplan apply'"
     echo -e "  ${GREEN}3${NC}) Не применять сейчас"
     local apply_choice
-    safe_read -p "Выбор [1]: " apply_choice || return 1
+    safe_read -p "Выбор [1]: " apply_choice || { restore_file_only "$backup" "$netplan_file"; return 1; }
     apply_choice=${apply_choice:-1}
 
     local result="failed"
@@ -1031,8 +1225,14 @@ apply_dns_to_netplan() {
 
     case "$result" in
         applied) info "✅ Конфигурация DNS обновлена!" ;;
-        saved)   info "💾 Изменения сохранены. Примените: sudo netplan apply" ;;
-        bad_choice) warn "⚠ Некорректный выбор. Примените вручную: sudo netplan apply" ;;
+        saved)
+            clear_dirty
+            info "💾 Изменения сохранены и применятся при перезагрузке или: sudo netplan apply"
+            ;;
+        bad_choice)
+            clear_dirty
+            warn "⚠ Некорректный выбор. Файл изменён; примените вручную: sudo netplan apply"
+            ;;
         failed)  warn "⚠ Изменения не применены (произошёл откат к резервной копии)." ;;
     esac
 }
@@ -1132,29 +1332,32 @@ dns_management() {
                 ;;
             8)
                 select_interface || { safe_read -p "Нажмите Enter..."; continue; }
-                
+
                 local netplan_file
                 netplan_file=$(ensure_netplan_file)
-                
+
                 warn "Вы собираетесь очистить DNS в $netplan_file для $SELECTED_IFACE."
                 local confirm
                 safe_read -p "Продолжить? (y/N): " confirm || continue
                 if [[ "${confirm,,}" == "y" ]]; then
-                    local backup="${netplan_file}.bak.$(date +%Y%m%d-%H%M%S)"
-                    create_backup "$netplan_file" "$backup"
+                    local backup
+                    backup=$(backup_name "$netplan_file")
+                    if ! create_backup "$netplan_file" "$backup"; then
+                        error "Не удалось создать бэкап — операция отменена."
+                        continue
+                    fi
                     info "Бэкап создан: $backup"
-                    
+                    mark_dirty "$netplan_file" "$backup"
+
                     if ! python3 -c "$PYTHON_HELPER" clear_dns "$netplan_file" "$SELECTED_IFACE"; then
-                        error "Ошибка при очистке DNS. Откат..."
-                        install -m 600 "$backup" "$netplan_file"
-                        netplan apply 2>/dev/null || true
+                        error "Ошибка при очистке DNS."
+                        restore_file_only "$backup" "$netplan_file"
                         continue
                     fi
 
                     if ! python3 -c "$PYTHON_HELPER" validate "$netplan_file"; then
-                        error "Ошибка в YAML после очистки! Откатываю бэкап..."
-                        install -m 600 "$backup" "$netplan_file"
-                        netplan apply 2>/dev/null || true
+                        error "Некорректная структура YAML после очистки!"
+                        restore_file_only "$backup" "$netplan_file"
                         continue
                     fi
 
@@ -1163,9 +1366,9 @@ dns_management() {
                     echo -e "  ${GREEN}2${NC}) Обычно: 'netplan apply'"
                     echo -e "  ${GREEN}3${NC}) Не применять сейчас"
                     local apply_choice
-                    safe_read -p "Выбор [1]: " apply_choice || continue
+                    safe_read -p "Выбор [1]: " apply_choice || { restore_file_only "$backup" "$netplan_file"; continue; }
                     apply_choice=${apply_choice:-1}
-                    
+
                     local result="failed"
                     case "$apply_choice" in
                         1) apply_netplan_safely "$netplan_file" "$backup" try && result="applied" ;;
@@ -1175,8 +1378,14 @@ dns_management() {
                     esac
                     case "$result" in
                         applied) info "✅ Конфигурация обновлена!" ;;
-                        saved)   info " Изменения сохранены. Примените: sudo netplan apply" ;;
-                        bad_choice) warn " Некорректный выбор. Примените вручную: sudo netplan apply" ;;
+                        saved)
+                            clear_dirty
+                            info "💾 Изменения сохранены и применятся при перезагрузке или: sudo netplan apply"
+                            ;;
+                        bad_choice)
+                            clear_dirty
+                            warn "⚠ Некорректный выбор. Файл изменён; примените вручную: sudo netplan apply"
+                            ;;
                         failed)  warn "⚠ Изменения не применены (произошёл откат к резервной копии)." ;;
                     esac
                 fi
@@ -1204,7 +1413,7 @@ main_menu() {
     while true; do
         header "Главное меню"
         echo "Выберите действие:"
-        echo -e "  ${GREEN}1${NC}) Добавить IP-адреса"
+        echo -e "  ${GREEN}1${NC}) Добавить IP-адреса (IPv4/IPv6)"
         echo -e "  ${GREEN}2${NC}) Удалить IP-адрес из конфига"
         echo -e "  ${GREEN}3${NC}) Показать конфигурацию Netplan"
         echo -e "  ${GREEN}4${NC}) Обновить статус интерфейсов"
@@ -1237,10 +1446,10 @@ main_menu() {
                 select_interface && remove_ip_from_netplan "$SELECTED_IFACE"
                 ;;
             3) show_netplan_config ;;
-            4) 
+            4)
                 clear 2>/dev/null || printf '\033[2J\033[H'
                 show_initial_status
-                continue 
+                continue
                 ;;
             5)
                 header "Диагностика Netplan"
@@ -1264,4 +1473,5 @@ main_menu() {
     done
 }
 
+check_cloud_init
 main_menu
