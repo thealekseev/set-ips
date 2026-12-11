@@ -1,34 +1,28 @@
 #!/bin/bash
 # ==============================================================================
-# Интерактивный менеджер IP и DNS для Netplan (Версия 9.0, audited)
+# Интерактивный менеджер IP и DNS для Netplan (Версия 10.0)
 #
-# Изменения по итогам аудита:
-#   1.  get_ssh_ips: корректное определение IP активных SSH-сессий даже под sudo
-#       (SSH_CONNECTION $3 + локальные адреса ESTAB-сокетов sshd; IPv6-safe)
-#   2.  Trap на INT/TERM/HUP с откатом файла; "грязное" состояние отслеживается
-#       глобально — обрыв связи не оставит изменённый конфиг для применения
-#       при перезагрузке
-#   3.  DNS-операции по умолчанию НЕ трогают dhcp (режим keep) — без риска
-#       отключить DHCP и потерять связь
-#   4.  apt без timeout (DPkg::Lock::Timeout + noninteractive); фоновый процесс
-#       run_cmd убивается в обработчике сигнала
-#   5.  Фильтр виртуальных интерфейсов: префиксы без якоря $ (docker0, veth*,
-#       wg0, tun0, virbr0, br-* теперь реально фильтруются)
-#   6.  Атомарная запись YAML (tempfile + os.replace); бэкап проверяется на успех
-#   7.  На путях ошибки ДО применения — только восстановление файла,
-#       без лишнего netplan apply; ошибки откаточного apply не подавляются
-#   8.  netplan generate перед ОБОИМИ режимами применения; честные сообщения
-#   9.  Детект cloud-init и предложение отключить его управление сетью
-#   10. Меню: 10#-арифметика (ввод "08" больше не падает), лимит длины числа
-#   11. Исправлен спиннер, убран мёртвый код, flock от параллельного запуска,
-#       уникальные имена бэкапов (PID), создание файла с umask 077
-#   12. Поддержка IPv6-статики при вводе IP; запрет /0, loopback и multicast
-#       для статических адресов; точное сравнение имён интерфейсов (awk)
+# Изменения по итогам повторного аудита (v10.0):
+#   1.  LF-переносы (CRLF ломал запуск). В репозиторий: .gitattributes -> "*.sh text eol=lf".
+#   2.  Python-хелпер: нормализация null/не-dict узлов YAML, поддержка addresses-mapping
+#       (lifetime), канонизация IPv6 (дедупликация), гарантированный version: 2,
+#       не-dict корень YAML -> код 2 (а не падение с кодом 1).
+#   3.  Детект renderer: якорь ^[[:space:]]*renderer: + поиск в /run и /lib/netplan.
+#   4.  Trap во время netplan try: ошибки откатного apply НЕ подавляются.
+#   5.  APPLIED_PENDING: при HUP/TERM во время netplan apply выполняется откатный apply.
+#   6.  trap restore_dirty EXIT: аварийный выход не оставит изменённый файл.
+#   7.  Валидация через ipaddress: запрет адреса сети/broadcast, 0.x, multicast,
+#       link-local для статики; DNS — multicast/broadcast/0.x/link-local.
+#   8.  Фильтр интерфейсов: bridge/sit/gre/erspan/ip6tnl/ip6gre/teql и др.
+#   9.  get_ssh_ips: срез %zone; каноническое сравнение через ipaddress.
+#   10. run_cmd: 137 = таймаут; спиннер стирает хвост (\033[K); проверка mktemp.
+#   11. ensure_netplan_file возвращает ошибку; проверка flock; apt-get guard.
+#   12. clear_dns: код 1 + сообщение, если нечего очищать; pre-check в меню DNS.
+#   13. Удаление секции целиком: предупреждение о DNS + удаление runtime IP.
 # ==============================================================================
 
 set -uo pipefail
 
-# ---------- Цвета ----------
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'
 BLUE='\033[0;34m'; CYAN='\033[0;36m'; MAGENTA='\033[0;35m'
 NC='\033[0m'
@@ -40,21 +34,26 @@ error() { echo -e "${RED}[ERROR]${NC} $*" >&2; }
 ok()    { echo -e "${GREEN}[ OK ]${NC} $*"; }
 header(){ echo -e "\n${CYAN}═══════════════════════════════════════════════════${NC}"; echo -e "${CYAN}  $*${NC}"; echo -e "${CYAN}═══════════════════════════════════════════════════${NC}\n"; }
 
-# ---------- Глобальное состояние ----------
 NETPLAN_FILE="/etc/netplan/99-static-ips.yaml"
-RUN_CMD_PID=""      # фоновый процесс run_cmd (убивается при сигнале)
-RUN_CMD_TMP=""      # его временный файл
-DIRTY_FILE=""       # файл, изменённый, но ещё не применённый/не откаченный
-DIRTY_BACKUP=""     # бэкап для его восстановления
+RUN_CMD_PID=""
+RUN_CMD_TMP=""
+DIRTY_FILE=""
+DIRTY_BACKUP=""
+APPLIED_PENDING_FILE=""
+APPLIED_PENDING_BACKUP=""
+TRY_FILE=""
+TRY_BACKUP=""
 
 mark_dirty()  { DIRTY_FILE="$1"; DIRTY_BACKUP="$2"; }
 clear_dirty() { DIRTY_FILE=""; DIRTY_BACKUP=""; }
+mark_applied_pending()  { APPLIED_PENDING_FILE="$1"; APPLIED_PENDING_BACKUP="$2"; }
+clear_applied_pending() { APPLIED_PENDING_FILE=""; APPLIED_PENDING_BACKUP=""; }
 
-# FIX #2: восстановление "грязного" файла при любом прерывании
 restore_dirty() {
     if [[ -n "$DIRTY_FILE" && -n "$DIRTY_BACKUP" && -f "$DIRTY_BACKUP" ]]; then
         if install -m 600 "$DIRTY_BACKUP" "$DIRTY_FILE" 2>/dev/null; then
             warn "Изменённый файл восстановлен из бэкапа: $DIRTY_BACKUP"
+            clear_dirty
         else
             error "НЕ удалось восстановить $DIRTY_FILE! Бэкап: $DIRTY_BACKUP"
         fi
@@ -70,17 +69,38 @@ on_signal() {
     fi
     [[ -n "$RUN_CMD_TMP" ]] && rm -f "$RUN_CMD_TMP" 2>/dev/null
     restore_dirty
+    if [[ -n "$APPLIED_PENDING_FILE" && -f "$APPLIED_PENDING_BACKUP" ]]; then
+        warn "Новый конфиг уже применялся — выполняю откатный netplan apply..."
+        install -m 600 "$APPLIED_PENDING_BACKUP" "$APPLIED_PENDING_FILE" 2>/dev/null || true
+        netplan apply || error "Откатный netplan apply вернул ошибку — проверьте сеть вручную!"
+    fi
     exit "$code"
+}
+
+try_rollback_trap() {
+    echo
+    error "Прервано во время netplan try. Откатываю файл и применяю исходный конфиг..."
+    if install -m 600 "$TRY_BACKUP" "$TRY_FILE"; then
+        clear_dirty
+        if netplan apply; then
+            info "Исходный конфиг восстановлен и применён."
+        else
+            error "Откатный netplan apply вернул ошибку — проверьте сеть вручную!"
+        fi
+    else
+        error "Не удалось восстановить $TRY_FILE из $TRY_BACKUP!"
+    fi
+    exit 130
 }
 
 set_global_traps() {
     trap 'on_signal SIGINT 130' INT
     trap 'on_signal SIGTERM 143' TERM
-    trap 'on_signal SIGHUP 129' HUP   # FIX: обрыв SSH-соединения тоже откатывает
+    trap 'on_signal SIGHUP 129' HUP
 }
 set_global_traps
+trap 'restore_dirty' EXIT
 
-# ---------- Проверка прав и зависимостей ----------
 if [[ $EUID -ne 0 ]]; then
     error "Скрипт нужно запускать от root (через sudo)."
     exit 1
@@ -91,16 +111,18 @@ if ! command -v netplan &>/dev/null; then
     exit 1
 fi
 
-# FIX #11: защита от параллельного запуска
-LOCK_FILE="/run/lock/set-ips.lock"
-[[ -d /run/lock ]] || LOCK_FILE="/tmp/set-ips.lock"
-exec 9>"$LOCK_FILE" || { error "Не могу открыть lock-файл $LOCK_FILE"; exit 1; }
-if ! flock -n 9; then
-    error "Другая копия скрипта уже запущена (lock: $LOCK_FILE)."
-    exit 1
+if command -v flock &>/dev/null; then
+    LOCK_FILE="/run/lock/set-ips.lock"
+    [[ -d /run/lock ]] || LOCK_FILE="/tmp/set-ips.lock"
+    exec 9>"$LOCK_FILE" || { error "Не могу открыть lock-файл $LOCK_FILE"; exit 1; }
+    if ! flock -n 9; then
+        error "Другая копия скрипта уже запущена (lock: $LOCK_FILE)."
+        exit 1
+    fi
+else
+    warn "flock не найден — защита от параллельного запуска недоступна."
 fi
 
-# ---------- Спиннер + Таймер (для диагностических команд) ----------
 run_cmd() {
     if [[ $# -lt 3 ]]; then
         error "run_cmd: нужно описание, таймаут и команда."
@@ -120,11 +142,13 @@ run_cmd() {
 
     echo -ne "${CYAN}[...]${NC} $description "
     local start_ms=$(date +%s%3N 2>/dev/null || echo "$(date +%s)000")
-    # FIX #11: восстановлены потерянные символы спиннера
     local spin_chars=('⠋' '⠙' '⠹' '⠸' '⠼' '⠴' '⠦' '⠧' '⠇' '⠏')
     local i=0
     local tmpfile
-    tmpfile=$(mktemp)
+    if ! tmpfile=$(mktemp); then
+        error "run_cmd: не удалось создать временный файл."
+        return 2
+    fi
     RUN_CMD_TMP="$tmpfile"
 
     timeout --kill-after=2 "$timeout_sec" "${cmd[@]}" > "$tmpfile" 2>&1 &
@@ -134,7 +158,7 @@ run_cmd() {
     while kill -0 "$pid" 2>/dev/null; do
         local current_ms=$(date +%s%3N 2>/dev/null || echo "$(date +%s)000")
         local elapsed=$(( (current_ms - start_ms) / 1000 ))
-        echo -ne "\r${CYAN}[${spin_chars[$i]}]${NC} $description (${elapsed}с)"
+        echo -ne "\r${CYAN}[${spin_chars[$i]}]${NC} $description (${elapsed}с)\033[K"
         i=$(( (i + 1) % ${#spin_chars[@]} ))
         sleep 0.1
     done
@@ -150,14 +174,14 @@ run_cmd() {
     time_str=$(printf "%d.%03d" "$duration_sec" "$duration_frac")
 
     if [[ $exit_code -eq 0 ]]; then
-        echo -e "\r${GREEN}[✓]${NC} $description ${BLUE}(${time_str} сек)${NC}"
+        echo -e "\r${GREEN}[✓]${NC} $description ${BLUE}(${time_str} сек)${NC}\033[K"
         if [[ "$show_output" == "yes" && -s "$tmpfile" ]]; then
             sed 's/^/  /' "$tmpfile"
         fi
-    elif [[ $exit_code -eq 124 ]]; then
-        echo -e "\r${RED}[⏱]${NC} $description ${RED}(таймаут ${timeout_sec}с)${NC}"
+    elif [[ $exit_code -eq 124 || $exit_code -eq 137 ]]; then
+        echo -e "\r${RED}[⏱]${NC} $description ${RED}(таймаут ${timeout_sec}с)${NC}\033[K"
     else
-        echo -e "\r${RED}[✗]${NC} $description ${BLUE}(${time_str} сек)${NC}"
+        echo -e "\r${RED}[✗]${NC} $description ${BLUE}(${time_str} сек)${NC}\033[K"
         if [[ -s "$tmpfile" ]]; then
             echo -e "${RED}Детали:${NC}"
             sed 's/^/  /' "$tmpfile"
@@ -168,13 +192,16 @@ run_cmd() {
     return $exit_code
 }
 
-# FIX #4: пакетные операции — БЕЗ timeout, с ожиданием блокировки dpkg
 check_python() {
     if ! command -v python3 &>/dev/null; then
         error "Python 3 не найден."
         exit 1
     fi
     if ! python3 -c "import yaml" 2>/dev/null; then
+        if ! command -v apt-get &>/dev/null; then
+            error "PyYAML не установлен, а apt-get недоступен. Установите python3-yaml вручную."
+            exit 1
+        fi
         warn "Модуль PyYAML не установлен. Устанавливаю..."
         export DEBIAN_FRONTEND=noninteractive
         info "Обновление списков пакетов (это может занять время)..."
@@ -191,22 +218,26 @@ check_python() {
 }
 check_python
 
-# ---------- Python-хелпер ----------
-# Коды возврата: 0=OK, 1=не найдено, 2=ошибка YAML/аргументов
 PYTHON_HELPER=$(cat <<'PYEOF'
-import sys, yaml, os, tempfile
+import sys, os, tempfile, ipaddress
+import yaml
+
+def err(msg, code=2):
+    print(f"ERROR: {msg}", file=sys.stderr)
+    sys.exit(code)
 
 def load(path):
     if not os.path.exists(path):
         return {}
     try:
         with open(path) as f:
-            return yaml.safe_load(f) or {}
+            cfg = yaml.safe_load(f) or {}
     except yaml.YAMLError as e:
-        print(f"ERROR: Ошибка парсинга YAML в {path}: {e}", file=sys.stderr)
-        sys.exit(2)
+        err(f"Ошибка парсинга YAML в {path}: {e}")
+    if not isinstance(cfg, dict):
+        err(f"Корень YAML в {path} не является mapping")
+    return cfg
 
-# FIX #6: атомарная запись — временный файл в том же каталоге + os.replace
 def save(path, cfg):
     directory = os.path.dirname(path) or "."
     fd, tmp = tempfile.mkstemp(dir=directory, prefix=".netplan-tmp-")
@@ -215,6 +246,7 @@ def save(path, cfg):
             try:
                 yaml.safe_dump(cfg, f, default_flow_style=False, sort_keys=False)
             except TypeError:
+                f.seek(0); f.truncate()
                 yaml.safe_dump(cfg, f, default_flow_style=False)
         os.chmod(tmp, 0o600)
         os.replace(tmp, path)
@@ -225,28 +257,77 @@ def save(path, cfg):
             pass
         raise
 
+def norm_addr(a):
+    # Каноническая форма адреса (IPv6 сжимается / нижний регистр)
+    a = str(a)
+    if "/" in a:
+        ip, plen = a.rsplit("/", 1)
+    else:
+        ip, plen = a, None
+    try:
+        ip = str(ipaddress.ip_address(ip))
+    except ValueError:
+        pass
+    return f"{ip}/{plen}" if plen is not None else ip
+
+def ro_net(cfg):
+    n = cfg.get("network")
+    return n if isinstance(n, dict) else {}
+
+def ro_eth(cfg):
+    e = ro_net(cfg).get("ethernets")
+    return e if isinstance(e, dict) else {}
+
+def ro_iface(cfg, iface):
+    i = ro_eth(cfg).get(iface)
+    return i if isinstance(i, dict) else {}
+
+def ensure_net(cfg):
+    net = cfg.get("network")
+    if not isinstance(net, dict):
+        net = {}
+        cfg["network"] = net
+    net.setdefault("version", 2)
+    eth = net.get("ethernets")
+    if not isinstance(eth, dict):
+        eth = {}
+        net["ethernets"] = eth
+    return net, eth
+
+def ensure_iface(eth, iface):
+    ic = eth.get(iface)
+    if not isinstance(ic, dict):
+        ic = {}
+        eth[iface] = ic
+    return ic
+
+def addr_items(ic):
+    # Список адресов (str) из list- или mapping-формы netplan
+    a = ic.get("addresses")
+    if isinstance(a, dict):
+        return [str(k) for k in a]
+    if isinstance(a, list):
+        return [str(x) for x in a]
+    return []
+
 if len(sys.argv) < 3:
-    print("ERROR: слишком мало аргументов", file=sys.stderr)
-    sys.exit(2)
+    err("слишком мало аргументов")
 
 action = sys.argv[1]
 path   = sys.argv[2]
 cfg    = load(path)
 
-# Проверка СТРУКТУРЫ (полная проверка синтаксиса — netplan generate в bash)
 if action == "validate":
     net = cfg.get("network")
     if not isinstance(net, dict):
-        print("ERROR: отсутствует или некорректен раздел 'network'", file=sys.stderr)
-        sys.exit(1)
+        err("отсутствует или некорректен раздел 'network'", 1)
     print("OK")
     sys.exit(0)
 
 if action == "show_structure":
-    net = cfg.get("network", {}) or {}
-    renderer = net.get("renderer", "systemd-networkd (по умолчанию)")
-    print(f"Renderer: {renderer}")
-    for iface, ifcfg in (net.get("ethernets", {}) or {}).items():
+    net = ro_net(cfg)
+    print(f"Renderer: {net.get('renderer', 'systemd-networkd (по умолчанию)')}")
+    for iface, ifcfg in ro_eth(cfg).items():
         print(f"\nИнтерфейс: {iface}")
         if isinstance(ifcfg, dict):
             for k, v in ifcfg.items():
@@ -254,99 +335,113 @@ if action == "show_structure":
     sys.exit(0)
 
 if action == "get_dns":
-    net = cfg.get("network", {}) or {}
     found = False
-    for iface, ifcfg in (net.get("ethernets", {}) or {}).items():
+    for iface, ifcfg in ro_eth(cfg).items():
         if isinstance(ifcfg, dict):
-            addrs = (ifcfg.get("nameservers", {}) or {}).get("addresses", []) or []
-            if addrs:
-                print(f"{iface}|{','.join(str(a) for a in addrs)}")
-                found = True
+            ns = ifcfg.get("nameservers")
+            if isinstance(ns, dict):
+                addrs = ns.get("addresses") or []
+                if isinstance(addrs, list) and addrs:
+                    print(f"{iface}|{','.join(str(a) for a in addrs)}")
+                    found = True
     if not found:
         print("EMPTY")
     sys.exit(0)
 
 if action == "set_dns":
-    if len(sys.argv) < 5:
-        print("ERROR: не указаны аргументы", file=sys.stderr)
-        sys.exit(2)
+    if len(sys.argv) < 6:
+        err("не указаны аргументы (iface mode dns...)")
     iface = sys.argv[3]
     mode = sys.argv[4]
-    dns_list = sys.argv[5:]
-
-    net = cfg.setdefault("network", {})
-    eth = net.setdefault("ethernets", {})
-    if_cfg = eth.setdefault(iface, {})
-    ns = if_cfg.setdefault("nameservers", {})
-
-    current_addrs = ns.get("addresses", []) or []
-
+    dns_list = [norm_addr(d) for d in sys.argv[5:]]
+    net, eth = ensure_net(cfg)
+    ic = ensure_iface(eth, iface)
+    ns = ic.get("nameservers")
+    if not isinstance(ns, dict):
+        ns = {}
+        ic["nameservers"] = ns
+    cur = ns.get("addresses")
+    if not isinstance(cur, list):
+        cur = []
     if mode == "append":
+        existing = {norm_addr(x) for x in cur}
         for d in dns_list:
-            if d not in current_addrs:
-                current_addrs.append(d)
-        ns["addresses"] = current_addrs
+            if d not in existing:
+                cur.append(d)
+                existing.add(d)
+        ns["addresses"] = cur
         print(f"DNS для {iface} дополнены: {', '.join(dns_list)}")
     else:
-        ns["addresses"] = list(dns_list)
+        ns["addresses"] = dns_list
         print(f"DNS для {iface} заменены на: {', '.join(dns_list)}")
-
     save(path, cfg)
     sys.exit(0)
 
 if action == "clear_dns":
     if len(sys.argv) < 4:
-        print("ERROR: не указан интерфейс", file=sys.stderr)
-        sys.exit(2)
+        err("не указан интерфейс")
     iface = sys.argv[3]
-    eth = (cfg.get("network", {}) or {}).get("ethernets", {}) or {}
-    if iface in eth and isinstance(eth[iface], dict) and "nameservers" in eth[iface]:
-        del eth[iface]["nameservers"]
+    ic = ro_eth(cfg).get(iface)
+    if isinstance(ic, dict) and "nameservers" in ic:
+        net, eth = ensure_net(cfg)
+        del ensure_iface(eth, iface)["nameservers"]
         save(path, cfg)
         print(f"DNS для {iface} очищен")
-    sys.exit(0)
+        sys.exit(0)
+    print(f"DNS для {iface} не заданы — нечего очищать")
+    sys.exit(1)
 
 if len(sys.argv) < 4:
-    print("ERROR: не указан интерфейс", file=sys.stderr)
-    sys.exit(2)
-
+    err("не указан интерфейс")
 iface = sys.argv[3]
 
 if action == "check_iface":
-    eth = (cfg.get("network", {}) or {}).get("ethernets", {}) or {}
-    sys.exit(0 if iface in eth else 1)
+    sys.exit(0 if iface in ro_eth(cfg) else 1)
 
 if action == "add_iface":
-    net = cfg.setdefault("network", {})
-    eth = net.setdefault("ethernets", {})
-    if_cfg = eth.setdefault(iface, {})
+    net, eth = ensure_net(cfg)
+    ic = ensure_iface(eth, iface)
     dhcp_mode = sys.argv[4] if len(sys.argv) > 4 else "keep"
     if dhcp_mode == "yes":
-        if_cfg["dhcp4"] = True
-        if_cfg["dhcp6"] = True
+        ic["dhcp4"] = True
+        ic["dhcp6"] = True
     elif dhcp_mode == "no":
-        if_cfg["dhcp4"] = False
-        if_cfg["dhcp6"] = False
-        if_cfg.setdefault("addresses", [])
+        ic["dhcp4"] = False
+        ic["dhcp6"] = False
+        ic.setdefault("addresses", [])
     save(path, cfg)
     print(f"Секция {iface} создана (dhcp: {dhcp_mode})")
     sys.exit(0)
 
 if action == "add_ips":
-    net = cfg.setdefault("network", {})
-    eth = net.setdefault("ethernets", {})
-    if_cfg = eth.setdefault(iface, {})
-    ips = sys.argv[4:]
-    existing = set(if_cfg.get("addresses", []) or [])
+    net, eth = ensure_net(cfg)
+    ic = ensure_iface(eth, iface)
+    ips = [norm_addr(x) for x in sys.argv[4:]]
+    a = ic.get("addresses")
     added = 0
-    for ip in ips:
-        if ip not in existing:
-            if_cfg.setdefault("addresses", []).append(ip)
-            existing.add(ip)
-            print(f"  + {ip}")
-            added += 1
-        else:
-            print(f"  = {ip} (уже есть)")
+    if isinstance(a, dict):
+        existing = {norm_addr(k) for k in a}
+        for ip in ips:
+            if ip not in existing:
+                a[ip] = {}
+                existing.add(ip)
+                print(f"  + {ip}")
+                added += 1
+            else:
+                print(f"  = {ip} (уже есть)")
+    else:
+        if not isinstance(a, list):
+            a = []
+            ic["addresses"] = a
+        existing = {norm_addr(x) for x in a}
+        for ip in ips:
+            if ip not in existing:
+                a.append(ip)
+                existing.add(ip)
+                print(f"  + {ip}")
+                added += 1
+            else:
+                print(f"  = {ip} (уже есть)")
     if added == 0:
         print("Все адреса уже были в конфигурации.")
         sys.exit(0)
@@ -354,10 +449,7 @@ if action == "add_ips":
     sys.exit(0)
 
 if action == "list_ips":
-    net = cfg.get("network", {}) or {}
-    eth = net.get("ethernets", {}) or {}
-    if_cfg = eth.get(iface, {}) or {}
-    addrs = if_cfg.get("addresses", []) or []
+    addrs = addr_items(ro_iface(cfg, iface))
     if not addrs:
         print("EMPTY")
         sys.exit(0)
@@ -366,51 +458,54 @@ if action == "list_ips":
     sys.exit(0)
 
 if action == "count_ips":
-    net = cfg.get("network", {}) or {}
-    eth = net.get("ethernets", {}) or {}
-    if_cfg = eth.get(iface, {}) or {}
-    print(len(if_cfg.get("addresses", []) or []))
+    print(len(addr_items(ro_iface(cfg, iface))))
     sys.exit(0)
 
 if action == "remove_ip":
-    # FIX #18: проверка аргумента до обращения
     if len(sys.argv) < 5:
-        print("ERROR: не указан IP для удаления", file=sys.stderr)
-        sys.exit(2)
-    net = cfg.setdefault("network", {})
-    eth = net.setdefault("ethernets", {})
-    if_cfg = eth.setdefault(iface, {})
-    ip_addr = sys.argv[4]
-    addrs = if_cfg.get("addresses", []) or []
-    if ip_addr in addrs:
-        addrs.remove(ip_addr)
-        if addrs:
-            if_cfg["addresses"] = addrs
-        else:
-            del if_cfg["addresses"]
-        save(path, cfg)
-    else:
-        print(f"IP {ip_addr} не найден.", file=sys.stderr)
+        err("не указан IP для удаления")
+    net, eth = ensure_net(cfg)
+    ic = ensure_iface(eth, iface)
+    target = norm_addr(sys.argv[4])
+    a = ic.get("addresses")
+    removed = False
+    if isinstance(a, dict):
+        for k in list(a):
+            if norm_addr(k) == target:
+                del a[k]
+                removed = True
+                break
+        if removed and not a:
+            del ic["addresses"]
+    elif isinstance(a, list):
+        for x in list(a):
+            if norm_addr(x) == target:
+                a.remove(x)
+                removed = True
+                break
+        if removed and not a:
+            del ic["addresses"]
+    if not removed:
+        print(f"IP {sys.argv[4]} не найден.", file=sys.stderr)
         sys.exit(1)
+    save(path, cfg)
     sys.exit(0)
 
 if action == "remove_iface":
-    eth = (cfg.get("network", {}) or {}).get("ethernets", {}) or {}
+    eth = ro_eth(cfg)
     if iface in eth:
-        del eth[iface]
+        net, eth2 = ensure_net(cfg)
+        del eth2[iface]
         save(path, cfg)
         print(f"Секция {iface} удалена из {path}")
-    else:
-        print(f"Секция {iface} не найдена", file=sys.stderr)
-        sys.exit(1)
-    sys.exit(0)
+        sys.exit(0)
+    print(f"Секция {iface} не найдена", file=sys.stderr)
+    sys.exit(1)
 
-print(f"ERROR: неизвестное действие {action}", file=sys.stderr)
-sys.exit(2)
+err(f"неизвестное действие {action}")
 PYEOF
 )
 
-# ---------- Предустановленные DNS-провайдеры ----------
 declare -A DNS_PROVIDERS=(
     ["cloudflare"]="Cloudflare (1.1.1.1, 1.0.0.1)"
     ["google"]="Google Public DNS (8.8.8.8, 8.8.4.4)"
@@ -433,39 +528,37 @@ declare -A DNS_IPV6=(
     ["adguard"]="2a10:50c0::ad1:ff 2a10:50c0::ad2:ff"
 )
 
-# ---------- Утилиты ----------
-
-# FIX #5: префиксы БЕЗ хвостового якоря — docker0/veth*/wg0/tun0/virbr0/br-* фильтруются
 get_interfaces() {
     ip -o link show | awk -F': ' '{
         split($2, a, "@");
         name = a[1];
-        if (name !~ /^(lo$|docker|veth|br-|br[0-9]|virbr|tun|tap|wg|bond|team|dummy|lxc|cni|flannel|cali)/) print name
+        if (name !~ /^(lo$|docker|veth|br-|br[0-9]|bridge|virbr|tun|tap|wg|bond|team|dummy|lxc|cni|flannel|cali|sit|gre|erspan|ip6tnl|ip6gre|teql|vti|ifb|nlmon|vxlan|genev|macvlan|macvtap|ipvlan|vrf)/) print name
     }'
 }
 
 ensure_netplan_file() {
     if [[ ! -f "$NETPLAN_FILE" ]]; then
         local renderer="networkd"
-        if grep -qE "renderer:[[:space:]]*NetworkManager" /etc/netplan/*.yaml 2>/dev/null; then
+        if grep -qE '^[[:space:]]*renderer:[[:space:]]*NetworkManager' \
+            /etc/netplan/*.yaml /run/netplan/*.yaml /lib/netplan/*.yaml 2>/dev/null; then
             renderer="NetworkManager"
         fi
-
         info_stderr "Создаю выделенный файл $NETPLAN_FILE"
-        # FIX #11: файл сразу создаётся с правами 600 (umask 077)
-        ( umask 077; cat > "$NETPLAN_FILE" <<EOF
+        if ! ( umask 077; cat > "$NETPLAN_FILE" <<EOF
 network:
   version: 2
   renderer: $renderer
   ethernets: {}
 EOF
-        )
+        ); then
+            error "Не удалось создать $NETPLAN_FILE"
+            return 1
+        fi
         chmod 600 "$NETPLAN_FILE"
     fi
     printf '%s\n' "$NETPLAN_FILE"
 }
 
-# FIX #6: результат создания бэкапа проверяется вызывающей стороной
 create_backup() {
     local src="$1"
     local dst="$2"
@@ -474,7 +567,6 @@ create_backup() {
     return 0
 }
 
-# FIX #11: уникальное имя бэкапа (секунды + PID)
 backup_name() {
     printf '%s.bak.%s.%s\n' "$1" "$(date +%Y%m%d-%H%M%S)" "$$"
 }
@@ -492,56 +584,67 @@ get_active_dns() {
 
 is_valid_ipv4() {
     local ip_addr="$1"
-    [[ "$ip_addr" == "0.0.0.0" ]] && return 1
     [[ "$ip_addr" =~ ^(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})$ ]] || return 1
-    local IFS='.'
-    local -a octets=($ip_addr)
-    local o
-    for o in "${octets[@]}"; do
-        (( 10#$o >= 0 && 10#$o <= 255 )) || return 1
-    done
-    return 0
+    python3 -c '
+import sys, ipaddress
+try:
+    a = ipaddress.IPv4Address(sys.argv[1])
+except ValueError:
+    sys.exit(1)
+if a.is_multicast or a.is_unspecified or a.is_reserved or a.packed[0] == 0:
+    sys.exit(1)
+sys.exit(0)' "$ip_addr" 2>/dev/null
 }
 
-# FIX #12: для СТАТИЧЕСКИХ адресов запрещены /0, loopback (127.x) и multicast (>=224)
 is_valid_cidr() {
     local cidr="$1"
     [[ "$cidr" =~ ^(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})/([1-9]|[12][0-9]|3[0-2])$ ]] || return 1
-    local ip_part="${cidr%/*}"
-    is_valid_ipv4 "$ip_part" || return 1
-    local first="${ip_part%%.*}"
-    (( first != 127 && first < 224 )) || return 1
-    return 0
-}
-
-is_valid_ipv6() {
-    local ip_addr="$1"
-    [[ "$ip_addr" == "::" || "$ip_addr" == "0.0.0.0" ]] && return 1
-    python3 -c 'import ipaddress,sys
+    python3 -c '
+import sys, ipaddress
 try:
-    ipaddress.IPv6Address(sys.argv[1])
-    sys.exit(0)
-except (ValueError, IndexError):
-    sys.exit(1)' "$ip_addr" 2>/dev/null
-}
-
-# FIX #12: IPv6-статика с префиксом; запрещены /0, loopback, multicast, link-local
-is_valid_ipv6_cidr() {
-    local cidr="$1"
-    [[ "$cidr" == */* ]] || return 1
-    python3 -c 'import ipaddress,sys
-try:
-    i = ipaddress.IPv6Interface(sys.argv[1])
-except (ValueError, IndexError):
+    i = ipaddress.IPv4Interface(sys.argv[1])
+except ValueError:
     sys.exit(1)
-ip = i.ip
-if i.network.prefixlen == 0 or ip.is_loopback or ip.is_multicast or ip.is_unspecified or ip.is_link_local:
+ip, net = i.ip, i.network
+if ip.is_loopback or ip.is_multicast or ip.is_unspecified or ip.is_link_local or ip.is_reserved:
+    sys.exit(1)
+if ip.packed[0] == 0:
+    sys.exit(1)
+if net.prefixlen < 31 and ip in (net.network_address, net.broadcast_address):
     sys.exit(1)
 sys.exit(0)' "$cidr" 2>/dev/null
 }
 
-# FIX #1: IP активных SSH-сессий, работает и под sudo (где SSH_* вырезаны).
-# Возвращает список локальных адресов; IPv6 корректно очищается от порта/скобок.
+is_valid_ipv6() {
+    local ip_addr="$1"
+    python3 -c '
+import sys, ipaddress
+try:
+    a = ipaddress.IPv6Address(sys.argv[1])
+except ValueError:
+    sys.exit(1)
+if a.is_multicast or a.is_unspecified or a.is_link_local:
+    sys.exit(1)
+sys.exit(0)' "$ip_addr" 2>/dev/null
+}
+
+is_valid_ipv6_cidr() {
+    local cidr="$1"
+    [[ "$cidr" == */* ]] || return 1
+    python3 -c '
+import sys, ipaddress
+try:
+    i = ipaddress.IPv6Interface(sys.argv[1])
+except ValueError:
+    sys.exit(1)
+ip, net = i.ip, i.network
+if net.prefixlen == 0 or ip.is_loopback or ip.is_multicast or ip.is_unspecified or ip.is_link_local:
+    sys.exit(1)
+if net.prefixlen < 127 and ip == net.network_address:
+    sys.exit(1)
+sys.exit(0)' "$cidr" 2>/dev/null
+}
+
 get_ssh_ips() {
     {
         if [[ -n "${SSH_CONNECTION:-}" ]]; then
@@ -549,11 +652,26 @@ get_ssh_ips() {
         fi
         ss -tnp 2>/dev/null \
             | awk '$1=="ESTAB" && /sshd/ {print $4}' \
-            | rev | cut -d: -f2- | rev | tr -d '[]' || true
+            | rev | cut -d: -f2- | rev | tr -d '[]' | sed 's/%.*//' || true
     } | grep -v '^$' | sort -u || true
 }
 
-# FIX #9: cloud-init может конфликтовать с нашей статикой
+ip_in_list() {
+    python3 -c '
+import sys, ipaddress
+def n(a):
+    try:
+        return str(ipaddress.ip_address(a.split("%")[0]))
+    except ValueError:
+        return a
+target = n(sys.argv[1])
+for line in sys.stdin:
+    line = line.strip()
+    if line and n(line) == target:
+        sys.exit(0)
+sys.exit(1)' "$1" 2>/dev/null
+}
+
 check_cloud_init() {
     local ci_file="/etc/netplan/50-cloud-init.yaml"
     local disable_file="/etc/cloud/cloud.cfg.d/99-disable-network-config.cfg"
@@ -574,7 +692,6 @@ check_cloud_init() {
     fi
 }
 
-# Восстановление файла БЕЗ netplan apply (конфиг ещё не применялся) — FIX #7
 restore_file_only() {
     local backup="$1" file="$2"
     if install -m 600 "$backup" "$file"; then
@@ -585,15 +702,17 @@ restore_file_only() {
     fi
 }
 
-# ---------- Безопасное применение Netplan ----------
 apply_netplan_safely() {
     local netplan_file="$1"
     local backup="$2"
     local mode="${3:-try}"
     local errfile
-    errfile=$(mktemp)
+    if ! errfile=$(mktemp); then
+        error "Не удалось создать временный файл для диагностики."
+        restore_file_only "$backup" "$netplan_file"
+        return 1
+    fi
 
-    # FIX: неинтерактивный stdin — НЕ применяем молча опасный apply
     if [[ "$mode" == "try" && ! -t 0 ]]; then
         warn "netplan try требует интерактивный stdin — изменения НЕ применяются."
         rm -f "$errfile"
@@ -601,7 +720,6 @@ apply_netplan_safely() {
         return 1
     fi
 
-    # FIX #8: настоящая проверка синтаксиса перед ОБОИМИ режимами
     info "Проверка конфигурации (netplan generate)..."
     if ! netplan generate 2>"$errfile"; then
         error "netplan generate не прошёл. Проверьте вывод:"
@@ -621,20 +739,22 @@ apply_netplan_safely() {
         echo -e "${YELLOW}>>> Ctrl+C — отмена с откатом бэкапа.${NC}"
         echo
 
-        # FIX #2: обработчик с откатом на INT, TERM и HUP (обрыв связи)
-        local sig_trap='echo; error "Прервано во время netplan try. Откатываю файл и применяю исходный конфиг..."; install -m 600 "'"$backup"'" "'"$netplan_file"'" 2>/dev/null; netplan apply 2>/dev/null || true; exit 130'
-        trap "$sig_trap" INT TERM HUP
+        TRY_FILE="$netplan_file"
+        TRY_BACKUP="$backup"
+        trap try_rollback_trap INT TERM HUP
+        mark_applied_pending "$netplan_file" "$backup"
 
         if netplan try --timeout 120; then
+            clear_applied_pending
             set_global_traps
             clear_dirty
             ok "Конфигурация применена и подтверждена."
             return 0
         else
+            clear_applied_pending
             set_global_traps
             error "Конфиг не подтверждён или отменён. Выполняю принудительный откат..."
             if [[ -n "$backup" && -f "$backup" ]] && install -m 600 "$backup" "$netplan_file"; then
-                # FIX #7: ошибки откаточного apply НЕ подавляются
                 if netplan apply; then
                     info "Восстановлен и применён бэкап: $backup"
                 else
@@ -647,15 +767,21 @@ apply_netplan_safely() {
             return 1
         fi
     else
-        # FIX #4: netplan apply — без timeout (нельзя обрывать на середине)
         info "Применение настроек (netplan apply)..."
-        errfile=$(mktemp)
+        if ! errfile=$(mktemp); then
+            error "Не удалось создать временный файл для диагностики."
+            restore_file_only "$backup" "$netplan_file"
+            return 1
+        fi
+        mark_applied_pending "$netplan_file" "$backup"
         if netplan apply 2>"$errfile"; then
+            clear_applied_pending
             rm -f "$errfile"
             clear_dirty
             ok "netplan apply выполнен."
             return 0
         else
+            clear_applied_pending
             error "netplan apply не сработал:"
             sed 's/^/  /' "$errfile"
             rm -f "$errfile"
@@ -671,7 +797,6 @@ apply_netplan_safely() {
     fi
 }
 
-# ---------- Отображение статуса ----------
 show_initial_status() {
     header "Текущий статус сетевых интерфейсов"
 
@@ -698,8 +823,6 @@ show_initial_status() {
             if [[ -n "$netplan_ips" ]]; then
                 echo -e "   ${CYAN}IP в $NETPLAN_FILE:${NC} $netplan_ips"
             fi
-
-            # FIX #12: точное сравнение имени интерфейса (без regex-метасимволов)
             local netplan_dns
             netplan_dns=$(python3 -c "$PYTHON_HELPER" get_dns "$NETPLAN_FILE" 2>/dev/null | awk -F'|' -v i="$iface" '$1==i {print $2; exit}')
             if [[ -n "$netplan_dns" ]]; then
@@ -722,8 +845,6 @@ show_initial_status() {
     fi
     echo
 }
-
-# ---------- Ввод и выбор ----------
 
 safe_read() {
     if ! read -r "$@"; then
@@ -756,7 +877,6 @@ select_interface() {
     while true; do
         local choice
         safe_read -p "Выберите номер интерфейса [1-${#ifaces[@]}]: " choice || return 1
-        # FIX #10: 10#-арифметика + лимит длины (защита от "08" и переполнения)
         if [[ "$choice" =~ ^[0-9]{1,9}$ ]] && (( 10#$choice >= 1 && 10#$choice <= ${#ifaces[@]} )); then
             SELECTED_IFACE="${ifaces[$((10#$choice-1))]}"
             info "Выбран интерфейс: $SELECTED_IFACE"
@@ -778,14 +898,13 @@ input_ips() {
         local ip_addr
         safe_read -p "IP #$counter (или Enter): " ip_addr || return 1
         [[ -z "$ip_addr" ]] && break
-        # FIX #12: поддержка IPv6-статики
         if is_valid_cidr "$ip_addr" || is_valid_ipv6_cidr "$ip_addr"; then
             ips+=("$ip_addr")
             info "Добавлен в список: $ip_addr"
             ((counter++))
         else
             warn "Некорректный формат. Примеры: 192.168.1.100/24, 2001:db8::10/64."
-            warn "Запрещены: /0, loopback, multicast, ведущие нули, IPv6 link-local."
+            warn "Запрещены: /0, loopback, multicast, link-local, адрес сети/broadcast, ведущие нули."
         fi
     done
 
@@ -816,18 +935,15 @@ show_netplan_config() {
     fi
 }
 
-# ---------- Операции с IP ----------
-
 add_ips_to_netplan() {
     local iface=$1
     shift
     local ips=("$@")
     local netplan_file
-    netplan_file=$(ensure_netplan_file)
+    netplan_file=$(ensure_netplan_file) || return 1
 
     local backup
     backup=$(backup_name "$netplan_file")
-    # FIX #6: бэкап обязателен — без него не работаем
     if ! create_backup "$netplan_file" "$backup"; then
         error "Не удалось создать бэкап — операция отменена."
         return 1
@@ -847,7 +963,6 @@ add_ips_to_netplan() {
     if [[ $py_rc -eq 1 ]]; then
         warn "Интерфейс '$iface' не описан в выделенном файле $netplan_file."
         echo "  Как настроить интерфейс?"
-        # FIX: безопасный вариант по умолчанию — не трогать dhcp
         echo -e "    ${GREEN}1${NC}) Не менять dhcp (наследовать из других файлов) — рекомендуется для доп. IP"
         echo -e "    ${GREEN}2${NC}) Статика + DHCP одновременно"
         echo -e "    ${YELLOW}3${NC}) Только статика (dhcp4: false) — ОПАСНО на DHCP-интерфейсе: может оборвать связь!"
@@ -921,7 +1036,7 @@ add_ips_to_netplan() {
 remove_ip_from_netplan() {
     local iface=$1
     local netplan_file
-    netplan_file=$(ensure_netplan_file)
+    netplan_file=$(ensure_netplan_file) || return 1
 
     local list
     list=$(python3 -c "$PYTHON_HELPER" list_ips "$netplan_file" "$iface" 2>/dev/null)
@@ -949,7 +1064,6 @@ remove_ip_from_netplan() {
     while true; do
         safe_read -p "Выберите номер для удаления [0-${#addrs[@]}]: " choice || return 1
         [[ "$choice" == "0" ]] && { info "Отмена."; return 0; }
-        # FIX #10
         if [[ "$choice" =~ ^[0-9]{1,9}$ ]] && (( 10#$choice >= 1 && 10#$choice <= ${#addrs[@]} )); then
             break
         fi
@@ -959,11 +1073,10 @@ remove_ip_from_netplan() {
     local ip_to_remove="${addrs[$((10#$choice-1))]}"
     local remove_whole_section="n"
 
-    # FIX #1: проверка по ВСЕМ локальным адресам активных SSH-сессий
     local ip_only="${ip_to_remove%/*}"
     local ssh_ips
     ssh_ips=$(get_ssh_ips)
-    if [[ -n "$ssh_ips" ]] && grep -qxF "$ip_only" <<< "$ssh_ips"; then
+    if [[ -n "$ssh_ips" ]] && ip_in_list "$ip_only" <<< "$ssh_ips"; then
         error "⚠ IP $ip_only используется активной SSH-сессией (возможно, вашей текущей)!"
         error "  Его удаление, скорее всего, оборвёт подключение."
         local force
@@ -973,6 +1086,11 @@ remove_ip_from_netplan() {
 
     if (( total <= 1 )); then
         warn "Это последний IP в конфиге для $iface."
+        local sec_dns
+        sec_dns=$(python3 -c "$PYTHON_HELPER" get_dns "$netplan_file" 2>/dev/null | awk -F'|' -v i="$iface" '$1==i {print $2; exit}')
+        if [[ -n "$sec_dns" ]]; then
+            warn "В секции $iface также заданы DNS (${sec_dns//,/ }) — при удалении секции они тоже будут удалены."
+        fi
         echo "Удаление последнего IP может:"
         echo "  • оставить пустую секцию (dhcp4/dhcp6 без addresses)"
         echo "  • или удалить секцию целиком (интерфейс вернётся к другим источникам конфигурации)"
@@ -1032,13 +1150,22 @@ remove_ip_from_netplan() {
     safe_read -p "Выбор [1]: " apply_choice || { restore_file_only "$backup" "$netplan_file"; return 1; }
     apply_choice=${apply_choice:-1}
 
+    cleanup_runtime_ips() {
+        if [[ "$remove_whole_section" == "y" ]]; then
+            local a
+            for a in "${addrs[@]}"; do
+                ip addr del "$a" dev "$iface" 2>/dev/null || true
+            done
+        else
+            ip addr del "$ip_to_remove" dev "$iface" 2>/dev/null || true
+        fi
+    }
+
     local result="failed"
     case "$apply_choice" in
         1)
             if apply_netplan_safely "$netplan_file" "$backup" try; then
-                if [[ "$remove_whole_section" == "n" ]]; then
-                    ip addr del "$ip_to_remove" dev "$iface" 2>/dev/null || true
-                fi
+                cleanup_runtime_ips
                 result="applied"
             else
                 result="failed"
@@ -1046,9 +1173,7 @@ remove_ip_from_netplan() {
             ;;
         2)
             if apply_netplan_safely "$netplan_file" "$backup" apply; then
-                if [[ "$remove_whole_section" == "n" ]]; then
-                    ip addr del "$ip_to_remove" dev "$iface" 2>/dev/null || true
-                fi
+                cleanup_runtime_ips
                 result="applied"
             else
                 result="failed"
@@ -1071,8 +1196,6 @@ remove_ip_from_netplan() {
         failed)  warn "⚠ Откат. IP остался в конфиге." ;;
     esac
 }
-
-# ---------- Управление DNS ----------
 
 show_dns_menu() {
     header "Управление DNS-серверами"
@@ -1123,9 +1246,8 @@ apply_dns_to_netplan() {
     shift
     local dns_list=("$@")
     local netplan_file
-    netplan_file=$(ensure_netplan_file)
+    netplan_file=$(ensure_netplan_file) || return 1
 
-    # FIX #12: точное сравнение интерфейса
     local existing_dns
     existing_dns=$(python3 -c "$PYTHON_HELPER" get_dns "$netplan_file" 2>/dev/null | awk -F'|' -v i="$iface" '$1==i {print $2; exit}')
 
@@ -1167,7 +1289,6 @@ apply_dns_to_netplan() {
 
     if [[ $py_rc -eq 1 ]]; then
         warn "Интерфейс '$iface' не описан в выделенном файле $netplan_file."
-        # FIX #3: для DNS по умолчанию НЕ трогаем dhcp — без риска потерять адрес
         echo "  Для смены DNS менять режим DHCP не нужно."
         echo -e "  ${GREEN}1${NC}) Создать секцию БЕЗ dhcp-ключей (рекомендуется, безопасно)"
         echo -e "  ${YELLOW}2${NC}) Создать с dhcp4: false (только если интерфейс уже статический!)${NC}"
@@ -1334,7 +1455,14 @@ dns_management() {
                 select_interface || { safe_read -p "Нажмите Enter..."; continue; }
 
                 local netplan_file
-                netplan_file=$(ensure_netplan_file)
+                netplan_file=$(ensure_netplan_file) || continue
+
+                local cur_dns
+                cur_dns=$(python3 -c "$PYTHON_HELPER" get_dns "$netplan_file" 2>/dev/null | awk -F'|' -v i="$SELECTED_IFACE" '$1==i {print $2; exit}')
+                if [[ -z "$cur_dns" ]]; then
+                    info "Для $SELECTED_IFACE DNS в $netplan_file не заданы — очищать нечего."
+                    continue
+                fi
 
                 warn "Вы собираетесь очистить DNS в $netplan_file для $SELECTED_IFACE."
                 local confirm
@@ -1350,7 +1478,7 @@ dns_management() {
                     mark_dirty "$netplan_file" "$backup"
 
                     if ! python3 -c "$PYTHON_HELPER" clear_dns "$netplan_file" "$SELECTED_IFACE"; then
-                        error "Ошибка при очистке DNS."
+                        info "DNS не были заданы — изменений нет."
                         restore_file_only "$backup" "$netplan_file"
                         continue
                     fi
@@ -1406,7 +1534,6 @@ dns_management() {
     done
 }
 
-# ---------- Главное меню ----------
 main_menu() {
     show_initial_status
 
